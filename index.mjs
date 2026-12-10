@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
@@ -1734,5 +1735,208 @@ export async function init(router) {
         } catch {
             res.status(502).end();
         }
+    });
+}
+
+function compileRoutePattern(pattern) {
+    const paramNames = [];
+    const escaped = String(pattern || '/')
+        .replace(/\/+$/, '')
+        .split('/')
+        .map((seg) => {
+            if (seg.startsWith(':')) {
+                paramNames.push(seg.slice(1));
+                return '([^/]+)';
+            }
+            return seg.replace(/[.*+?^${}()|[\]\\]/g, (m) => '\\' + m);
+        })
+        .join('/');
+    return { regex: new RegExp('^' + (escaped || '') + '/?' + String.fromCharCode(36)), paramNames };
+}
+
+function readJsonBody(req, maxBytes = 2 * 1024 * 1024) {
+    return new Promise((resolve, reject) => {
+        const chunks = [];
+        let total = 0;
+        req.on('data', (chunk) => {
+            total += chunk.length;
+            if (total > maxBytes) {
+                reject(Object.assign(new Error('Payload too large'), { statusCode: 413 }));
+                req.destroy();
+                return;
+            }
+            chunks.push(chunk);
+        });
+        req.on('end', () => {
+            if (chunks.length === 0) return resolve({});
+            const raw = Buffer.concat(chunks).toString('utf8').trim();
+            if (!raw) return resolve({});
+            const ct = String(req.headers['content-type'] || '').toLowerCase();
+            if (!ct || ct.includes('application/json') || raw.startsWith('{') || raw.startsWith('[')) {
+                try {
+                    return resolve(JSON.parse(raw));
+                } catch {
+                    return reject(Object.assign(new Error('Invalid JSON body'), { statusCode: 400 }));
+                }
+            }
+            return resolve({});
+        });
+        req.on('error', reject);
+    });
+}
+
+function parseCliArgs(argv) {
+    const out = {};
+    for (let i = 0; i < argv.length; i++) {
+        const arg = argv[i];
+        if ((arg === '--port' || arg === '-p') && argv[i + 1]) {
+            out.port = argv[++i];
+        } else if (arg.startsWith('--port=')) {
+            out.port = arg.slice(7);
+        } else if ((arg === '--host' || arg === '-H') && argv[i + 1]) {
+            out.host = argv[++i];
+        } else if (arg.startsWith('--host=')) {
+            out.host = arg.slice(7);
+        }
+    }
+    return out;
+}
+
+export async function startStandaloneServer(options = {}) {
+    const cli = parseCliArgs(process.argv.slice(2));
+    const portRaw = options.port ?? cli.port ?? process.env.PORT ?? 8787;
+    const port = Math.max(1, Math.min(65535, Number(portRaw) || 8787));
+    const host = String(options.host ?? cli.host ?? process.env.HOST ?? '127.0.0.1').trim() || '127.0.0.1';
+
+    const routes = [];
+    const addRoute = (method, pattern, handler) => {
+        const { regex, paramNames } = compileRoutePattern(pattern);
+        routes.push({ method, regex, paramNames, handler });
+    };
+    const router = {
+        get: (pattern, handler) => addRoute('GET', pattern, handler),
+        post: (pattern, handler) => addRoute('POST', pattern, handler),
+    };
+
+    await init(router);
+
+    const server = http.createServer(async (req, res) => {
+        res.setHeader('Access-Control-Allow-Origin', '*');
+        res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+        res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With');
+        res.setHeader('Access-Control-Allow-Private-Network', 'true');
+
+        if (req.method === 'OPTIONS') {
+            res.statusCode = 204;
+            return res.end();
+        }
+
+        res.status = (code) => {
+            res.statusCode = code;
+            return res;
+        };
+        res.json = (payload) => {
+            if (!res.headersSent) {
+                res.setHeader('Content-Type', 'application/json; charset=utf-8');
+            }
+            if (!res.writableEnded) {
+                res.end(JSON.stringify(payload));
+            }
+        };
+        res.send = (body) => {
+            if (body === undefined || body === null) {
+                if (!res.writableEnded) res.end();
+                return;
+            }
+            if (Buffer.isBuffer(body)) {
+                if (!res.writableEnded) res.end(body);
+                return;
+            }
+            if (typeof body === 'object') {
+                return res.json(body);
+            }
+            if (!res.headersSent) {
+                res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+            }
+            if (!res.writableEnded) {
+                res.end(String(body));
+            }
+        };
+
+        try {
+            const parsedUrl = new URL(req.url || '/', `http://${host}:${port}`);
+            let pathname = parsedUrl.pathname || '/';
+            if (pathname === '/api/plugins/pixiv-proxy' || pathname.startsWith('/api/plugins/pixiv-proxy/')) {
+                pathname = pathname.slice('/api/plugins/pixiv-proxy'.length) || '/';
+            }
+
+            const query = {};
+            for (const [k, v] of parsedUrl.searchParams.entries()) {
+                query[k] = v;
+            }
+            req.query = query;
+            req.params = {};
+
+            const method = String(req.method || 'GET').toUpperCase();
+            let matched = null;
+            let matchedExec = null;
+            for (const r of routes) {
+                if (r.method !== method) continue;
+                const exec = r.regex.exec(pathname);
+                if (exec) {
+                    matched = r;
+                    matchedExec = exec;
+                    break;
+                }
+            }
+
+            if (!matched) {
+                return res.status(404).json({ ok: false, error: `Not found: ${method} ${pathname}` });
+            }
+
+            matched.paramNames.forEach((name, idx) => {
+                try {
+                    req.params[name] = decodeURIComponent(matchedExec[idx + 1] || '');
+                } catch {
+                    req.params[name] = matchedExec[idx + 1] || '';
+                }
+            });
+
+            if (method === 'POST') {
+                req.body = await readJsonBody(req);
+            } else {
+                req.body = {};
+            }
+
+            await matched.handler(req, res);
+        } catch (err) {
+            const code = Number(err?.statusCode) || 500;
+            if (!res.headersSent) {
+                res.status(code).json({ ok: false, error: err?.message || 'Internal server error' });
+            } else if (!res.writableEnded) {
+                res.end();
+            }
+        }
+    });
+
+    await new Promise((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(port, host, () => {
+            server.removeListener('error', reject);
+            resolve();
+        });
+    });
+
+    const displayHost = host === '0.0.0.0' ? '127.0.0.1' : host;
+    console.log(`[pixiv-proxy] Standalone server listening on http://${host}:${port}`);
+    console.log(`[pixiv-proxy] Fill in Pixiv-Companion proxy URL: http://${displayHost}:${port}`);
+    return server;
+}
+
+const __entryFile = fileURLToPath(import.meta.url);
+if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(__entryFile)) {
+    startStandaloneServer().catch((err) => {
+        console.error('[pixiv-proxy] Failed to start standalone server:', err?.message || err);
+        process.exit(1);
     });
 }
