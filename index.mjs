@@ -1,9 +1,13 @@
+import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import zlib from 'node:zlib';
+
+const execFileAsync = promisify(execFile);
 
 export const info = {
     id: 'pixiv-proxy',
@@ -1956,9 +1960,67 @@ export async function startStandaloneServer(options = {}) {
     return server;
 }
 
+async function autoUpdateStandaloneRepo() {
+    if (process.env.PIXIV_PROXY_NO_AUTO_UPDATE === '1' || process.argv.includes('--no-update')) {
+        return false;
+    }
+    if (!fs.existsSync(path.join(__dirname, '.git'))) {
+        return false;
+    }
+    const runGit = async (args, timeout = 10000) => {
+        const { stdout } = await execFileAsync('git', args, {
+            cwd: __dirname,
+            timeout,
+            windowsHide: true,
+        });
+        return String(stdout || '').trim();
+    };
+    try {
+        const status = await runGit(['status', '--porcelain'], 5000);
+        if (status) {
+            console.log('[pixiv-proxy] 检测到本地未提交改动，跳过启动自动更新');
+            return false;
+        }
+        const beforeHead = await runGit(['rev-parse', 'HEAD'], 5000);
+        await runGit(['pull', '--ff-only'], 10000);
+        const afterHead = await runGit(['rev-parse', 'HEAD'], 5000);
+        if (beforeHead && afterHead && beforeHead !== afterHead) {
+            console.log(`[pixiv-proxy] 已拉取最新更新 (${beforeHead.slice(0, 7)} -> ${afterHead.slice(0, 7)})，正在重启加载新版本...`);
+            return true;
+        }
+    } catch (err) {
+        console.warn('[pixiv-proxy] 自动更新跳过:', err?.message || err);
+    }
+    return false;
+}
+
 const __entryFile = fileURLToPath(import.meta.url);
 if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(__entryFile)) {
-    startStandaloneServer().catch((err) => {
+    (async () => {
+        const updated = await autoUpdateStandaloneRepo();
+        if (updated) {
+            const child = spawn(process.execPath, process.argv.slice(1), {
+                stdio: 'inherit',
+                env: {
+                    ...process.env,
+                    PIXIV_PROXY_NO_AUTO_UPDATE: '1',
+                },
+            });
+            child.on('exit', (code, signal) => {
+                if (signal) process.kill(process.pid, signal);
+                process.exit(code ?? 0);
+            });
+            child.on('error', (err) => {
+                console.error('[pixiv-proxy] 重启新版本失败，继续使用当前进程:', err?.message || err);
+                startStandaloneServer().catch((e) => {
+                    console.error('[pixiv-proxy] Failed to start standalone server:', e?.message || e);
+                    process.exit(1);
+                });
+            });
+            return;
+        }
+        await startStandaloneServer();
+    })().catch((err) => {
         console.error('[pixiv-proxy] Failed to start standalone server:', err?.message || err);
         process.exit(1);
     });
