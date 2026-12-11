@@ -448,6 +448,7 @@ export async function init(router) {
     async function resolveCurrentUser() {
         if (!userPhpSessId) return null;
 
+        let ajaxErr = null;
         // 优先从 PHPSESSID 前缀 (uid_token) 直接调 JSON 接口校验，避开首页 HTML 波动
         const uidMatch = userPhpSessId.match(/^(\d+)_/);
         if (uidMatch) {
@@ -469,16 +470,29 @@ export async function init(router) {
                         xRestrict: 0,
                     };
                 }
-            } catch {
-                // 若接口异常，继续走首页 meta 回退
+            } catch (err) {
+                ajaxErr = err;
+                console.warn('[pixiv-proxy] resolveCurrentUser ajax check failed:', err?.message || err);
             }
         }
 
         const resp = await fetch('https://www.pixiv.net/', {
             headers: buildPixivHeaders('text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'),
+            signal: AbortSignal.timeout(12000),
         });
         const html = await resp.text();
+        const isCfChallenge = resp.headers.get('cf-mitigated') === 'challenge'
+            || /Just a moment|cf-browser-verification|challenge-platform/i.test(html);
+        if (isCfChallenge || resp.status === 403) {
+            throw new Error(`Pixiv 请求被 Cloudflare/风控拦截 (HTTP ${resp.status})，请开启代理 TUN 模式或更换节点`);
+        }
+        if (!resp.ok) {
+            throw new Error(`Pixiv 首页请求失败 (HTTP ${resp.status})`);
+        }
         const meta = parseMetaGlobalData(html);
+        if (!meta && ajaxErr) {
+            throw new Error(`无法解析 Pixiv 登录信息（${ajaxErr?.message || '网络或风控异常'}）`);
+        }
         const u = meta?.userData;
         if (!u || !u.id) return null;
         cachedUserId = String(u.id);
@@ -499,13 +513,18 @@ export async function init(router) {
         try {
             const user = await resolveCurrentUser();
             if (!user) {
-                return res.json({ ok: true, isLogin: false, reason: 'Cookie 已失效或未登录' });
+                const formatBad = !/^\d+_.+/.test(userPhpSessId);
+                const reason = formatBad
+                    ? 'Cookie 格式异常（请填写 PHPSESSID 的值，形如 数字_字符串）或已失效'
+                    : 'Cookie 已失效或未登录';
+                return res.json({ ok: true, isLogin: false, reason });
             }
             if (!cachedCsrfToken) {
                 ensureCsrfToken(false).catch(() => {});
             }
             res.json({ ok: true, isLogin: true, user });
         } catch (err) {
+            console.warn('[pixiv-proxy] /account failed:', err?.message || err);
             res.status(502).json({ ok: false, error: err?.message || 'Failed to fetch account info' });
         }
     });
@@ -1823,7 +1842,11 @@ export async function startStandaloneServer(options = {}) {
     const server = http.createServer(async (req, res) => {
         res.setHeader('Access-Control-Allow-Origin', '*');
         res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-        res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With');
+        const reqHeaders = req.headers['access-control-request-headers'];
+        res.setHeader(
+            'Access-Control-Allow-Headers',
+            reqHeaders ? String(reqHeaders) : 'Content-Type, Authorization, X-Requested-With, X-CSRF-Token',
+        );
         res.setHeader('Access-Control-Allow-Private-Network', 'true');
 
         if (req.method === 'OPTIONS') {
