@@ -511,6 +511,10 @@ export async function init(router) {
                 if (err?.isNetworkError) {
                     throw err;
                 }
+                // Pixiv JSON 接口明确返回了鉴权失败或用户不存在，说明网络通畅但 Cookie 无效/已过期，不再回退易触发 Cloudflare 的 HTML 首页
+                if (err?.isPixivAuthError || err?.httpStatus === 404) {
+                    return null;
+                }
                 ajaxErr = err;
                 console.warn('[pixiv-proxy] resolveCurrentUser ajax check failed:', err?.message || err);
             }
