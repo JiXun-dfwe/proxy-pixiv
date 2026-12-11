@@ -138,20 +138,53 @@ function buildPixivHeaders(accept = 'application/json, text/plain, */*') {
     return headers;
 }
 
+function formatPixivNetworkError(err) {
+    const code = String(err?.cause?.code || err?.code || '').trim();
+    const name = String(err?.name || '').trim();
+    const msg = String(err?.message || '').trim();
+    const isTimeout = name === 'TimeoutError'
+        || name === 'AbortError'
+        || code === 'UND_ERR_CONNECT_TIMEOUT'
+        || code === 'ETIMEDOUT'
+        || /timed out|timeout/i.test(msg);
+    if (isTimeout) {
+        return `连接 Pixiv 超时（代理无法直连 Pixiv，墙内请开启代理软件 TUN 模式或检查节点${code ? ` [${code}]` : ''}）`;
+    }
+    const isNetwork = msg === 'fetch failed'
+        || /^(ECONNRESET|ECONNREFUSED|ENOTFOUND|EHOSTUNREACH|ENETUNREACH|EAI_AGAIN|UND_ERR_)/i.test(code);
+    if (isNetwork) {
+        return `无法连接到 Pixiv（网络中断或未走代理，墙内请开启 TUN 模式${code ? ` [${code}]` : ''}）`;
+    }
+    return msg || 'Pixiv 请求失败';
+}
+
 async function pixivFetchJson(url, timeoutMs = 12000) {
-    const resp = await fetch(url, {
-        headers: buildPixivHeaders(),
-        signal: AbortSignal.timeout(timeoutMs),
-    });
+    let resp;
+    try {
+        resp = await fetch(url, {
+            headers: buildPixivHeaders(),
+            signal: AbortSignal.timeout(timeoutMs),
+        });
+    } catch (err) {
+        throw Object.assign(new Error(formatPixivNetworkError(err)), { isNetworkError: true, cause: err });
+    }
     const text = await resp.text();
     let json;
     try {
         json = JSON.parse(text);
     } catch {
+        const isCf = resp.headers.get('cf-mitigated') === 'challenge'
+            || /Just a moment|cf-browser-verification|challenge-platform/i.test(text);
+        if (isCf) {
+            throw new Error(`Pixiv 请求被 Cloudflare 人机验证拦截 (HTTP ${resp.status})，请开启 TUN 模式或更换节点`);
+        }
         throw new Error(`Pixiv returned non-JSON (HTTP ${resp.status})`);
     }
     if (!resp.ok || json?.error) {
-        throw new Error(json?.message || `Pixiv HTTP ${resp.status}`);
+        const err = new Error(json?.message || `Pixiv HTTP ${resp.status}`);
+        err.httpStatus = resp.status;
+        err.isPixivAuthError = resp.status === 401 || resp.status === 403 || resp.status === 400;
+        throw err;
     }
     return json;
 }
@@ -475,15 +508,23 @@ export async function init(router) {
                     };
                 }
             } catch (err) {
+                if (err?.isNetworkError) {
+                    throw err;
+                }
                 ajaxErr = err;
                 console.warn('[pixiv-proxy] resolveCurrentUser ajax check failed:', err?.message || err);
             }
         }
 
-        const resp = await fetch('https://www.pixiv.net/', {
-            headers: buildPixivHeaders('text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'),
-            signal: AbortSignal.timeout(12000),
-        });
+        let resp;
+        try {
+            resp = await fetch('https://www.pixiv.net/', {
+                headers: buildPixivHeaders('text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'),
+                signal: AbortSignal.timeout(12000),
+            });
+        } catch (err) {
+            throw new Error(formatPixivNetworkError(err));
+        }
         const html = await resp.text();
         const isCfChallenge = resp.headers.get('cf-mitigated') === 'challenge'
             || /Just a moment|cf-browser-verification|challenge-platform/i.test(html);
